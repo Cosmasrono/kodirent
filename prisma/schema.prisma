@@ -1,0 +1,247 @@
+// Numeric IDs preserve existing KodiRent URLs and API contracts. Counters allocate IDs atomically.
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mongodb"
+  url = env("DATABASE_URL")
+}
+
+model counters {
+  key String @id @map("_id")
+  value Int @default(0)
+}
+
+model users {
+  id Int @id @map("_id")
+  name String
+  phone String
+  email String?
+  role String
+  activated Int @default(0)
+  pin_hash String?
+  @@unique([phone])
+}
+
+model properties {
+  id Int @id @map("_id")
+  name String
+  owner_id Int?
+  wifi_name String?
+  wifi_password String?
+  wifi_policy String @default("auto")
+  @@unique([name])
+}
+
+model units {
+  id Int @id @map("_id")
+  property_id Int
+  label String
+  kind String?
+  rent Int?
+  @@unique([property_id, label])
+}
+
+model leases {
+  id Int @id @map("_id")
+  unit_id Int
+  user_id Int
+  ref String
+  rent Int
+  deposit Int
+  due_day Int
+  start_date String
+  end_date String?
+  sms_only Int
+  @@unique([ref])
+  @@index([unit_id, end_date])
+  @@index([user_id, end_date])
+}
+
+model bills {
+  id Int @id @map("_id")
+  lease_id Int
+  kind String
+  due String
+  amount Int
+  period String
+  @@unique([lease_id, kind, period])
+  @@index([due])
+}
+
+model payments {
+  id Int @id @map("_id")
+  bill_id Int?
+  lease_id Int?
+  amount Int
+  account_ref String?
+  external_ref String
+  gateway_ref String?
+  checkout_ref String?
+  receipt String?
+  status String
+  source String
+  created String
+  @@unique([external_ref])
+  @@index([lease_id, status])
+  @@index([bill_id])
+}
+
+model tickets {
+  id Int @id @map("_id")
+  lease_id Int
+  category String
+  description String
+  status String
+  assignee Int?
+  bill_id Int?
+  created String
+  @@index([lease_id])
+  @@index([assignee])
+}
+
+model ticket_updates {
+  id Int @id @map("_id")
+  ticket_id Int
+  actor Int
+  body String
+  created String
+  @@index([ticket_id])
+}
+
+model photos {
+  id Int @id @map("_id")
+  ticket_id Int
+  content Bytes
+  stage String
+  @@index([ticket_id])
+}
+
+model sessions {
+  token String @id @map("_id")
+  user_id Int
+  expires Int
+  @@index([user_id])
+  @@index([expires])
+}
+
+model auth_limits {
+  key String @id @map("_id")
+  started Int
+  attempts Int
+}
+
+model email_codes {
+  challenge String @id @map("_id")
+  user_id Int
+  email String
+  code_hash String
+  expires Int
+  attempts Int @default(0)
+  @@index([user_id])
+}
+
+model audit {
+  id Int @id @map("_id")
+  actor Int?
+  event String
+  detail String
+  created String
+}
+
+model sms {
+  id Int @id @map("_id")
+  phone String
+  message String
+  status String @default("Queued")
+  created String
+  bill_id Int?
+  @@index([phone])
+  @@index([status])
+}
+
+model accounts {
+  code String @id @map("_id")
+  name String
+  type String
+}
+
+model journal {
+  id Int @id @map("_id")
+  date String
+  memo String
+  source String
+  source_id Int
+  lease_id Int?
+  created String
+  @@unique([source, source_id])
+  @@index([date])
+  @@index([lease_id])
+}
+
+model journal_lines {
+  id Int @id @map("_id")
+  journal_id Int
+  account String
+  debit Int @default(0)
+  credit Int @default(0)
+  @@index([journal_id])
+  @@index([account])
+}
+
+model allocations {
+  id Int @id @map("_id")
+  payment_id Int?
+  bill_id Int?
+  lease_id Int
+  amount Int
+  kind String
+  created String
+  @@index([bill_id])
+  @@index([payment_id])
+  @@index([lease_id])
+}
+
+model notices {
+  id Int @id @map("_id")
+  lease_id Int
+  given_on String
+  move_out String
+  status String
+  given_by Int?
+  created String
+  @@index([lease_id, status])
+}
+
+model settings {
+  key String @id @map("_id")
+  value String
+}
+
+model wifi_requests {
+  id Int @id @map("_id")
+  lease_id Int
+  status String
+  created String
+  decided String?
+  decided_by Int?
+  note String?
+  @@index([lease_id])
+}
+
+model reminders {
+  bill_id Int @id @map("_id")
+  sent String
+}
+
+model move_outs {
+  lease_id Int @id @map("_id")
+  deposit_paid Int
+  damage Int
+  applied Int
+  credit Int
+  refund Int
+  method String
+  created String
+}
