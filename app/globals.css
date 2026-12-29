@@ -206,6 +206,9 @@ button.tile:hover:not(:disabled) { border-color: #9aadc7; background: #fafcff; }
 
 /* Status is always written out; colour is a secondary cue. */
 .badge { flex: none; padding: 4px 9px; border-radius: 6px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.badges { display: flex; flex-wrap: wrap; gap: 6px; }
+.tile .badges { margin-top: 8px; }
+.heading + .badges { margin: -6px 0 14px; }
 .badge.good { background: #eaf5ef; color: #236444; }
 .badge.warn { background: #fff3db; color: #79520b; }
 .badge.bad { background: #fcebea; color: #a02e28; }

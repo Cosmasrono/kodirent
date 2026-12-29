@@ -86,7 +86,7 @@ export function StatementView({ leaseId }: { leaseId: unknown }) {
       ))}
       <div className="ledger-row muted">
         <span>Rent and bills now</span>
-        <strong>{num(data.owed) ? `Owes ${money(data.owed)}` : num(data.credit) ? `Credit ${money(data.credit)}` : "Fully paid"}</strong>
+        <strong>{num(data.owed) ? `Owes ${money(data.owed)}` : num(data.credit) ? `Credit ${money(data.credit)}` : data.rentBilled ? "Fully paid" : "No rent billed yet"}</strong>
       </div>
       <div className="ledger-row muted">
         <span>Deposit held (refundable)</span>

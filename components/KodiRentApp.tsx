@@ -39,8 +39,52 @@ const STATUS_TONE: Record<string, Tone> = {
   Approved: "good", Declined: "bad",
 };
 
+/** "2027-01-05" as "5 January 2027". */
+const longDate = (value: unknown) => new Date(`${textOf(value)}T00:00:00Z`).toLocaleDateString("en-KE", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
+
+/** The day in Kenya on which something was recorded. */
+const kenyaDay = (timestamp: unknown) => new Date(textOf(timestamp)).toLocaleDateString("en-CA", { timeZone: "Africa/Nairobi" });
+
+type Label = { text: string; tone: Tone };
+const Badges = ({ labels }: { labels: Label[] }) => <span className="badges">{labels.map((label) => <Badge key={label.text} {...label} />)}</span>;
+
+/**
+ * What a current tenant has paid: the deposit and the rent each get a label, or one "Fully paid" when
+ * nothing is left. `bills` may hold everyone's. Without any rent billed yet, only the deposit is judged.
+ */
+function paymentLabels(tenancy: RowData, bills: RowData[]): Label[] {
+  const own = bills.filter((item) => item.lease_id === tenancy.id && item.kind !== "Deposit");
+  const rent = own.filter((item) => item.kind === "Rent");
+  const unpaid = (items: RowData[]) => items.some((item) => num(item.balance) > 0);
+  const started = (items: RowData[]) => items.some((item) => num(item.balance) > 0 && num(item.paid) > 0);
+  const labels: Label[] = [];
+  const hasDeposit = num(tenancy.deposit) > 0, depositDue = num(tenancy.deposit_due) > 0;
+  if (!depositDue && rent.length && !unpaid(own)) return [{ text: "Fully paid", tone: "good" }];
+  if (hasDeposit) labels.push(!depositDue ? { text: "Deposit paid", tone: "good" }
+    : num(tenancy.deposit_paid) > 0 ? { text: "Deposit part paid", tone: "warn" } : { text: "Deposit unpaid", tone: "bad" });
+  if (rent.length) labels.push(!unpaid(rent) ? { text: "Rent paid", tone: "good" }
+    : started(rent) ? { text: "Rent part paid", tone: "warn" } : { text: "Rent unpaid", tone: "bad" });
+  else labels.push({ text: "No rent billed yet", tone: "neutral" });
+  if (unpaid(own.filter((item) => item.kind !== "Rent"))) labels.push({ text: "Other bills unpaid", tone: "bad" });
+  return labels;
+}
+
+type RoomState = "vacant" | "reserved" | "occupied";
+const ROOM_BADGE: Record<RoomState, { text: string; tone: Tone }> = {
+  vacant: { text: "Vacant", tone: "good" },
+  reserved: { text: "Awaiting deposit", tone: "warn" },
+  occupied: { text: "Occupied", tone: "info" },
+};
+/** A room with a tenant is only occupied once their deposit is paid in full. */
+const roomState = (unit: RowData): RoomState => num(unit.occupied) === 1 ? "occupied" : num(unit.reserved) === 1 ? "reserved" : "vacant";
+function countRooms(units: RowData[]) {
+  const count = { vacant: 0, reserved: 0, occupied: 0 };
+  for (const unit of units) count[roomState(unit)]++;
+  return count;
+}
+
 function Tile({ title, subtitle, icon: Icon, onClick, badge }: {
-  title: string; subtitle: string; icon: LucideIcon; onClick?: () => void; badge?: { text: string; tone: Tone };
+  title: string; subtitle: string; icon: LucideIcon; onClick?: () => void; badge?: Label | Label[];
 }) {
   const inner = (
     <>
@@ -50,8 +94,9 @@ function Tile({ title, subtitle, icon: Icon, onClick, badge }: {
       <span className="body">
         <span className="title" style={{ display: "block" }}>{title}</span>
         <span className="subtitle" style={{ display: "block" }}>{subtitle}</span>
+        {Array.isArray(badge) && <Badges labels={badge} />}
       </span>
-      {badge && <Badge {...badge} />}
+      {badge && !Array.isArray(badge) && <Badge {...badge} />}
       {onClick && <ChevronRight className="chevron" size={22} />}
     </>
   );
@@ -97,6 +142,15 @@ const ordinal = (n: number) => `${n}${n % 10 === 1 && n !== 11 ? "st" : n % 10 =
 const monthName = (period: string) =>
   new Date(period + "-01T00:00:00Z").toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" });
 
+/** "Deposit", or the month and type of any other bill: "December 2026 rent". */
+const billName = (item: RowData) => item.kind === "Deposit" ? "Deposit" : `${monthName(textOf(item.period))} ${textOf(item.kind).toLowerCase()}`;
+/** A tenancy's unpaid bills by name, the deposit first and then the oldest: "Deposit KSh 8,000 · December 2026 rent KSh 5,000". */
+function unpaidText(bills: RowData[], leaseId: unknown, separator = " · ") {
+  return bills.filter((item) => item.lease_id === leaseId && num(item.balance) > 0)
+    .sort((a, b) => Number(b.kind === "Deposit") - Number(a.kind === "Deposit") || textOf(a.due).localeCompare(textOf(b.due)))
+    .map((item) => `${billName(item)} ${money(item.balance)}`).join(separator);
+}
+
 const ROOM_TYPES: Choices = ["Single room", "Bedsitter", "One bedroom", "Two bedroom", "Three bedroom", "Shop", "Other"]
   .map((type) => [type, type]);
 
@@ -125,7 +179,7 @@ export default function KodiRentApp() {
   const [data, setData] = useState<RowData>({});
   const [page, setPage] = useState("home");
   const [propertySearch, setPropertySearch] = useState("");
-  const [roomFilter, setRoomFilter] = useState<"all" | "vacant" | "occupied">("all");
+  const [roomFilter, setRoomFilter] = useState<"all" | RoomState>("all");
   const [dashboardError, setDashboardError] = useState<string | null>(null);
   const [dashboardReady, setDashboardReady] = useState(false);
   const [dataLoading, setDataLoading] = useState(false);
@@ -517,16 +571,21 @@ export default function KodiRentApp() {
       if (!values) return;
       await execute(async () => {
         const item = await api("/leases", { ...values, unit_id: unit.id, sms_only: values.access === "sms" });
-        return `Tenancy activated. Account ${textOf(item.ref)}.${activationNote(item.activation)}`;
+        const rentNote = item.first_rent ? ` ${monthName(textOf(item.first_rent))} rent of ${money(item.rent)} is also billed.` : "";
+        const added = num(values.deposit) > 0 ? `Tenant added. The room is held for them until the ${money(values.deposit)} deposit is paid.` : "Tenancy activated.";
+        return `${added}${rentNote} Account ${textOf(item.ref)}.${activationNote(item.activation)}`;
       });
       return;
     }
     const activated = num(active.activated) === 1;
     const choice = await choose(
       `Room ${textOf(active.room)} · ${textOf(active.tenant)}`,
-      `${textOf(active.phone)}\n${textOf(active.email) || "No email yet, so they can't use the app"}\nRent ${money(active.rent)} · Due day ${textOf(active.due_day)}\n` +
+      (num(active.deposit_due) ? "Awaiting deposit: not occupied until it is paid in full\n" : "") +
+        `Payment status: ${paymentLabels(active, rows("bills")).map((label) => label.text).join(" · ")}\n` +
+        `${textOf(active.phone)}\n${textOf(active.email) || "No email yet, so they can't use the app"}\nRent ${money(active.rent)} · Due day ${textOf(active.due_day)}\n` +
         `PayBill account ${textOf(active.ref)}\n` +
-        `Rent and bills: ${num(active.owed) ? `owes ${money(active.owed)}` : num(active.credit) ? `credit ${money(active.credit)}` : "fully paid"}\n` +
+        `Rent and bills: ${num(active.owed) ? `owes ${money(active.owed)} · ${unpaidText(rows("bills").filter((item) => item.kind !== "Deposit"), active.id)}` : num(active.credit) ? `credit ${money(active.credit)}` : num(active.rent_billed) ? "fully paid" : "no rent billed yet"}\n` +
+        (active.next_rent ? `Next rent: ${money(active.rent)} due ${longDate(active.next_rent)}\n` : "") +
         `Deposit held (refundable): ${money(active.deposit_paid)}` +
         (num(active.deposit_due) ? ` · ${money(active.deposit_due)} not yet paid` : "") + "\n" +
         (active.notice_move_out ? `Moving out ${textOf(active.notice_move_out)} (notice given ${textOf(active.notice_given_on)})\n` : "") +
@@ -660,6 +719,11 @@ export default function KodiRentApp() {
       { key: "date", label: "Date received (YYYY-MM-DD)", initial: dateToday() },
     ]);
     if (!values) return;
+    // Money already received can't be refused here, but the administrator should know what it leaves unpaid.
+    const depositDue = num(tenancy.deposit_due);
+    if (num(values.amount) > 0 && num(values.amount) < depositDue && (await choose("Less than the deposit",
+      `${money(values.amount)} doesn't cover the ${money(depositDue)} deposit still unpaid. The room stays "Awaiting deposit" until the rest is paid.`,
+      [["confirm", "Record it anyway"]])) !== "confirm") return;
     await execute(async () => {
       const result = await api(`/leases/${textOf(tenancy.id)}/payments`, values);
       return `Payment recorded: ${money(result.applied)} paid bills` +
@@ -743,14 +807,32 @@ export default function KodiRentApp() {
       return;
     }
     const depositDue = num(tenancy.deposit_due);
-    const total = num(tenancy.owed) + depositDue;
-    const suggested = item ? Math.max(num(item.balance), depositDue) : total;
-    const input = await form(item ? `Pay ${textOf(item.kind)} ${textOf(item.period)}` : "Pay with M-Pesa", [
-      { key: "amount", numeric: true, initial: suggested > 0 ? String(suggested) : "",
-        label: depositDue > 0 ? `Amount (KSh) · at least ${money(depositDue)} for your deposit` : "Amount (KSh) · any amount; extra is kept as credit" },
+    const suggested = item ? num(item.balance) : num(tenancy.owed);
+    let title = item ? `Pay ${textOf(item.kind)} ${textOf(item.period)}` : "Pay with M-Pesa";
+    let fixed = 0;
+    if (depositDue > 0) {
+      const full = depositDue + num(tenancy.owed);
+      const parts = unpaidText(rows("bills"), tenancy.id, " + ");
+      const pick = await choose("How much would you like to pay?",
+        `Your deposit is paid first and secures the room. Anything left over goes to your rent.${full > depositDue ? `\n\nFull amount: ${parts}.` : ""}`,
+        [
+          ["deposit", `Deposit only · ${money(depositDue)}`],
+          ...(full > depositDue ? ([["full", `Full amount · ${money(full)}`]] as Choices) : []),
+          ["other", `Another amount · ${money(depositDue)} or more`],
+        ]);
+      if (!pick) return;
+      if (pick !== "other") {
+        fixed = pick === "full" ? full : depositDue;
+        title = `Pay ${pick === "full" ? "full amount" : "deposit"} · ${money(fixed)}`;
+      }
+    }
+    const entered = await form(title, [
+      ...(fixed ? [] : [{ key: "amount", numeric: true, initial: !depositDue && suggested > 0 ? String(suggested) : "",
+        label: depositDue > 0 ? `Amount (KSh) · ${money(depositDue)} or more` : "Amount (KSh) · any amount; extra is kept as credit" }]),
       { key: "phone", label: "M-Pesa phone number", initial: textOf(tenancy.phone) },
     ]);
-    if (!input) return;
+    if (!entered) return;
+    const input = fixed ? { ...entered, amount: fixed } : entered;
     if (num(input.amount) < Math.max(depositDue, 1)) {
       showToast(depositDue > 0 ? `Pay at least ${money(depositDue)}: your deposit must be paid in full first.` : "Enter an amount.");
       return;
@@ -1086,7 +1168,7 @@ export default function KodiRentApp() {
           {!properties.length && <Empty message="No properties have been assigned." />}
           {properties.map((property) => (
             <Tile key={textOf(property.id)} title={textOf(property.name)} icon={Building}
-              subtitle={`${textOf(property.occupied)} of ${textOf(property.units)} units occupied\n` +
+              subtitle={`${textOf(property.occupied)} of ${textOf(property.units)} units occupied${num(property.reserved) ? ` · ${textOf(property.reserved)} awaiting deposit` : ""}\n` +
                 `${money(property.collected)} rent collected · ${money(property.billed)} billed\n` +
                 `${money(property.deposits_held)} deposits held (refundable)`} />
           ))}
@@ -1103,7 +1185,7 @@ export default function KodiRentApp() {
     const next = [...owing].sort((a, b) => textOf(a.due).localeCompare(textOf(b.due)))[0];
     if (!admin) return TenantHome(active, balance, next);
     const wifiRequests = records(data, "wifi_requests").filter((request) => request.status === "Pending");
-    const occupied = units.filter((unit) => num(unit.occupied) === 1).length;
+    const { occupied, reserved, vacant } = countRooms(units);
     const needsSetup = !properties.length || !units.length;
     return (
       <>
@@ -1134,7 +1216,7 @@ export default function KodiRentApp() {
         <div className="portfolio-stats">
           <Summary label="Properties" value={String(properties.length)} icon={Building} />
           <Summary label="Occupied rooms" value={String(occupied)} icon={House} />
-          <Summary label="Vacant rooms" value={String(units.length - occupied)} icon={DoorOpen} />
+          <Summary label={`Vacant rooms${reserved ? ` · ${reserved} more awaiting deposit` : ""}`} value={String(vacant)} icon={DoorOpen} />
           <Summary label="Unpaid bills" value={money(balance)} icon={Banknote} />
         </div>
         <Heading level={2} title="Quick actions" detail="The things you do most often" />
@@ -1150,13 +1232,13 @@ export default function KodiRentApp() {
         </div>
         {properties.length ? <div className="property-cards">{properties.slice(0, 3).map((property) => {
           const own = units.filter((unit) => unit.property_id === property.id);
-          const inUse = own.filter((unit) => num(unit.occupied) === 1).length;
+          const { occupied: inUse, reserved, vacant } = countRooms(own);
           return (
             <button type="button" className="property-card" key={textOf(property.id)} onClick={() => { setPropertySearch(textOf(property.name)); setRoomFilter("all"); go("properties"); }}>
-              <div className="property-card-top"><span className="property-building-icon"><Building size={23} /></span><span className="property-tag">{own.length ? `${own.length - inUse} vacant` : "Add rooms"}</span></div>
+              <div className="property-card-top"><span className="property-building-icon"><Building size={23} /></span><span className="property-tag">{own.length ? `${vacant} vacant` : "Add rooms"}</span></div>
               <div className="property-card-body">
                 <div className="property-card-title">{textOf(property.name)}<ArrowUpRight size={18} /></div>
-                <div className="property-meta">{plural(own.length, "room", "rooms")}<span aria-hidden="true">·</span>{inUse} occupied</div>
+                <div className="property-meta">{plural(own.length, "room", "rooms")}<span aria-hidden="true">·</span>{inUse} occupied{reserved > 0 && <><span aria-hidden="true">·</span>{reserved} awaiting deposit</>}</div>
                 <div className="occupancy-track" aria-hidden="true"><span style={{ width: `${own.length ? inUse / own.length * 100 : 0}%` }} /></div>
                 <div className="property-meta">{own.length ? `${Math.round(inUse / own.length * 100)}% occupied` : "Ready to set up"}</div>
               </div>
@@ -1209,18 +1291,21 @@ export default function KodiRentApp() {
     return (
       <>
         <Heading title={`Hello, ${textOf(user?.name)}`} detail={`${unitOf(active.id)} · Account ${textOf(active.ref)}`} />
+        <Badges labels={paymentLabels(active, bills)} />
         <div className="balance tenant">
           <div className="label">{balance > 0 ? "Total amount due" : "Your balance"}</div>
           <div className="amount">{money(balance)}</div>
-          {next && <div className="note">{overdue ? `Was due ${textOf(next.due)}` : `Due ${textOf(next.due)}`} · {textOf(next.kind)} {textOf(next.period)}</div>}
-          {!next && <div className="note">You're fully paid. Thank you!</div>}
+          {next && <div className="note">{overdue ? `Was due ${textOf(next.due)}` : `Due ${textOf(next.due)}`}</div>}
+          {next && <div className="note">Unpaid: {unpaidText(bills, active.id)}</div>}
+          {!next && <div className="note">{num(active.rent_billed) ? "You're fully paid. Thank you!" : "No rent billed yet."}</div>}
+          {!next && Boolean(active.next_rent) && <div className="note">Next rent: {money(active.rent)} due {longDate(active.next_rent)}</div>}
           {num(active.credit) > 0 && (
             <div className="credit-note">Credit {money(active.credit)} · used automatically for your next bill</div>
           )}
           <button type="button" className="btn btn-light" disabled={busy} onClick={() => promptPayment(active)}>
             <Smartphone size={18} /> {balance > 0 ? `Pay with M-Pesa` : "Pay in advance with M-Pesa"}
           </button>
-          {num(active.deposit_due) > 0 && <div className="note">Your deposit of {money(active.deposit_due)} must be paid first. You can pay more in the same payment.</div>}
+          {num(active.deposit_due) > 0 && <div className="note">Pay your {money(active.deposit_due)} deposit, the full amount, or any amount above the deposit.</div>}
           {bills.filter((item) => num(item.balance) > 0).length > 1 && <div className="note">One payment covers your unpaid bills, oldest first. <button type="button" className="balance-link" onClick={() => go("bills")}>View all unpaid bills</button></div>}
           <div className="note">Paying with cash? Take it directly to management. It shows here once they record it.</div>
           {textOf(data.paybill) && <button type="button" className="paybill-line" onClick={() => copyText(`M-Pesa PayBill ${textOf(data.paybill)}, Account ${textOf(active.ref)}`)}>
@@ -1286,8 +1371,7 @@ export default function KodiRentApp() {
     const query = propertySearch.trim().toLowerCase();
     const matchesRoom = (unit: RowData, property: RowData) => {
       const tenancy = tenantIn(unit);
-      const occupied = !!tenancy || num(unit.occupied) === 1;
-      const matchesStatus = roomFilter === "all" || (roomFilter === "occupied" ? occupied : !occupied);
+      const matchesStatus = roomFilter === "all" || roomFilter === roomState(unit);
       const matchesQuery = !query || [property.name, unit.label, unit.kind, tenancy?.tenant].some((value) => textOf(value).toLowerCase().includes(query));
       return matchesStatus && matchesQuery;
     };
@@ -1315,7 +1399,7 @@ export default function KodiRentApp() {
             <div className="field-box search-field"><Search size={20} aria-hidden="true" /><input id="property-search" type="search" value={propertySearch} placeholder="Search by name or room number" onChange={(event) => setPropertySearch(event.target.value)} />{propertySearch && <button type="button" className="credential-toggle" onClick={() => setPropertySearch("")}>Clear</button>}</div>
           </div>
           <div className="filter-tabs" role="group" aria-label="Filter rooms">
-            {([['all', 'All rooms'], ['vacant', 'Vacant'], ['occupied', 'Occupied']] as const).map(([value, label]) => <button type="button" key={value} aria-pressed={roomFilter === value} className={roomFilter === value ? "selected" : ""} onClick={() => setRoomFilter(value)}>{label}</button>)}
+            {([['all', 'All rooms'], ['vacant', 'Vacant'], ['reserved', 'Awaiting deposit'], ['occupied', 'Occupied']] as const).map(([value, label]) => <button type="button" key={value} aria-pressed={roomFilter === value} className={roomFilter === value ? "selected" : ""} onClick={() => setRoomFilter(value)}>{label}</button>)}
           </div>
           <p className="small" role="status">{query || roomFilter !== "all" ? `${plural(visibleProperties.length, "property", "properties")} matching your filters` : "Select a room to manage its tenant, rent, or details."}</p>
         </>}
@@ -1323,13 +1407,13 @@ export default function KodiRentApp() {
         {!!properties.length && !visibleProperties.length && <div className="empty"><p>No rooms match your search.</p><button type="button" className="btn btn-outline" onClick={clearFilters}>Clear filters</button></div>}
         {visibleProperties.map((property) => {
           const own = units.filter((unit) => unit.property_id === property.id);
-          const vacant = own.filter((unit) => num(unit.occupied) !== 1).length;
+          const { occupied, reserved, vacant } = countRooms(own);
           return (
             <section key={textOf(property.id)} className="property-group">
-              <div className="property-section-head"><span className="property-building-icon"><Building size={25} /></span><Heading level={2} title={textOf(property.name)} detail={own.length ? `${plural(own.length, "room", "rooms")} · ${own.length - vacant} occupied` : "No rooms yet"} /><Badge text={`${vacant} vacant`} tone={vacant ? "warn" : "neutral"} /></div>
+              <div className="property-section-head"><span className="property-building-icon"><Building size={25} /></span><Heading level={2} title={textOf(property.name)} detail={own.length ? `${plural(own.length, "room", "rooms")} · ${occupied} occupied${reserved ? ` · ${reserved} awaiting deposit` : ""}` : "No rooms yet"} /><Badge text={`${vacant} vacant`} tone={vacant ? "warn" : "neutral"} /></div>
               <div className="tiles">{own.filter((unit) => matchesRoom(unit, property)).map((unit) => {
                 const tenancy = tenantIn(unit);
-                return <Tile key={textOf(unit.id)} title={`Room ${textOf(unit.label)}`} subtitle={`${roomSummary(unit)}\n${tenancy ? textOf(tenancy.tenant) : "Vacant · Select to add a tenant"}`} icon={DoorOpen} badge={{ text: tenancy ? "Occupied" : "Vacant", tone: tenancy ? "info" : "good" }} onClick={() => openUnit(unit)} />;
+                return <Tile key={textOf(unit.id)} title={`Room ${textOf(unit.label)}`} subtitle={`${roomSummary(unit)}\n${tenancy ? `${ROOM_BADGE[roomState(unit)].text} · ${textOf(tenancy.tenant)}` + (unpaidText(bills, tenancy.id) ? `\nUnpaid: ${unpaidText(bills, tenancy.id)}` : "") : "Vacant · Select to add a tenant"}`} icon={DoorOpen} badge={tenancy ? paymentLabels(tenancy, bills) : ROOM_BADGE[roomState(unit)]} onClick={() => openUnit(unit)} />;
               })}</div>
               {!own.length && <button type="button" className="btn btn-outline" disabled={busy} onClick={() => addRooms(property.id)}><Plus size={18} />Add rooms to {textOf(property.name)}</button>}
               <details className="settings-disclosure"><summary>Property Wi-Fi settings</summary>
@@ -1376,8 +1460,8 @@ export default function KodiRentApp() {
 
   /**
    * Money expected for a month across every occupied room, against what has been paid.
-   * Counts rent, water, service charge and other bills for the month. Rent the month's billing
-   * run would raise but hasn't yet is expected too. Deposits are refundable, so they are left out.
+   * Counts rent, water, service charge and other bills for the month. Rent that automatic billing
+   * will raise for the month but hasn't yet is expected too. Deposits are refundable, so they are left out.
    */
   /** Next month and the seven before it, plus whichever month is selected. */
   function rentMonths() {
@@ -1403,7 +1487,10 @@ export default function KodiRentApp() {
         const dueDay = `${rentMonth}-${textOf(tenancy.due_day).padStart(2, "0")}`;
         const rentDue = textOf(tenancy.start_date) > dueDay ? textOf(tenancy.start_date) : dueDay;
         const leaving = Boolean(tenancy.notice_move_out) && textOf(tenancy.notice_move_out) < rentDue;
-        const unbilled = !rent && !tenancy.end_date && !leaving ? num(tenancy.rent) : 0;
+        // Expected before it is billed only if automatic billing will bill this month: from the next rent date on.
+        const nextRent = textOf(tenancy.next_rent);
+        const willBill = nextRent !== "" && nextRent.slice(0, 7) <= rentMonth;
+        const unbilled = !rent && !tenancy.end_date && !leaving && willBill ? num(tenancy.rent) : 0;
         const billed = monthBills.reduce((sum, b) => sum + num(b.amount), 0);
         // Credit only exists once every raised bill is paid, so it is money waiting for the unbilled rent.
         const waiting = Math.min(num(tenancy.credit), unbilled);
@@ -1416,7 +1503,8 @@ export default function KodiRentApp() {
         let status: string;
         if (!expected) {
           state = "none";
-          status = leaving ? `Not billed · leaving ${textOf(tenancy.notice_move_out)}` : tenancy.end_date ? "Not billed · moved out" : "Nothing billed";
+          status = leaving ? `Not billed · leaving ${textOf(tenancy.notice_move_out)}` : tenancy.end_date ? "Not billed · moved out"
+            : `No rent billed for ${monthName(rentMonth)}${nextRent ? ` · next rent due ${longDate(nextRent)}` : ""}`;
         } else if (left <= 0) {
           state = "paid";
           status = waiting ? `Fully paid · ${money(paid)}, rent held as credit until it is billed` : `Fully paid · ${money(paid)}`;
@@ -1520,7 +1608,7 @@ export default function KodiRentApp() {
             </select>
           </label>
           <span className="small" style={{ fontSize: 14 }}>
-            {rowsForMonth.length} occupied {rowsForMonth.length === 1 ? "room" : "rooms"} · {paidCount} of {counted.length} fully paid
+            {plural(rowsForMonth.length, "tenancy", "tenancies")} · {paidCount} of {counted.length} fully paid
           </span>
         </div>
         <div className="summaries" style={{ marginTop: 0 }}>
@@ -1551,13 +1639,66 @@ export default function KodiRentApp() {
     );
   }
 
+  /** Every tenancy with a deposit: the payments that covered it, newest first, then those still unpaid, then past tenants. */
+  function depositRows() {
+    const deposits = records(data, "allocations").filter((a) => a.bill_kind === "Deposit" && (a.kind === "receipt" || a.kind === "credit"));
+    return leases
+      .filter((tenancy) => num(tenancy.deposit_paid) > 0 || (!tenancy.end_date && num(tenancy.deposit_due) > 0))
+      .map((tenancy) => {
+        const parts = deposits.filter((a) => a.lease_id === tenancy.id).map((a) => {
+          const payment = byId(payments, a.payment_id);
+          return { amount: num(a.amount), day: kenyaDay(payment?.created ?? a.created),
+            how: `${payment?.source === "PayHero" ? "M-Pesa in app" : textOf(payment?.source) || "Payment"}${payment?.receipt ? ` · ${textOf(payment.receipt)}` : ""}` };
+        }).sort((a, b) => b.day.localeCompare(a.day));
+        const badge: Label[] = tenancy.end_date ? [{ text: "Moved out", tone: "neutral" }] : paymentLabels(tenancy, bills);
+        return { tenancy, parts, badge, last: parts[0]?.day ?? "" };
+      })
+      .sort((a, b) => Number(Boolean(a.tenancy.end_date)) - Number(Boolean(b.tenancy.end_date)) || b.last.localeCompare(a.last) || unitOf(a.tenancy.id).localeCompare(unitOf(b.tenancy.id), undefined, { numeric: true }));
+  }
+
+  /** Deposits by room: who paid, how much, when and how. They are refundable, so they stay apart from rent. */
+  function DepositList() {
+    const list = depositRows();
+    const current = list.filter(({ tenancy }) => !tenancy.end_date);
+    const sum = (field: string) => current.reduce((total, { tenancy }) => total + num(tenancy[field]), 0);
+    const paid = current.filter(({ tenancy }) => num(tenancy.deposit_due) === 0).length;
+    return (
+      <>
+        <Heading level={2} title="Deposits" detail="Which rooms have paid their deposit, when and how. Tap a room for details." />
+        {!list.length ? <Empty message="No deposits yet. They show here once you add a tenant with a deposit." /> : <>
+          <div className="summaries" style={{ marginTop: 0 }}>
+            <div className="summary"><div className="value">{paid} of {current.length}</div><div className="label">Deposits fully paid</div></div>
+            <div className="summary"><div className="value">{money(sum("deposit_paid"))}</div><div className="label">Held now (refundable)</div></div>
+            <div className="summary"><div className="value">{money(sum("deposit_due"))}</div><div className="label">Still to be paid</div></div>
+          </div>
+          {list.map(({ tenancy, parts, badge }) => (
+            <Tile key={textOf(tenancy.id)} title={unitOf(tenancy.id)} icon={Banknote} badge={badge}
+              subtitle={[
+                textOf(tenancy.tenant),
+                ...parts.map((part) => `${money(part.amount)} paid on ${longDate(part.day)} · ${part.how}`),
+                ...(!tenancy.end_date && num(tenancy.deposit_due) > 0 ? [`${money(tenancy.deposit_due)} not paid yet`] : []),
+                ...(tenancy.end_date ? [`Settled when they moved out on ${longDate(tenancy.end_date)}`] : []),
+              ].join("\n")}
+              onClick={() => {
+                const unit = byId(units, tenancy.unit_id);
+                if (!tenancy.end_date && unit) void openUnit(unit);
+                else void showContent(`Statement · ${textOf(tenancy.tenant)}`, <StatementView leaseId={tenancy.id} />);
+              }} />
+          ))}
+        </>}
+      </>
+    );
+  }
+
   function AdminPaymentsPage() {
     return (
       <>
         <Heading title="Payments" detail="Who has paid, and every payment received" />
         <Heading level={2} title="Monthly collections"
-          detail="All occupied rooms: money expected for the month against what has been paid. Tap a room for details." />
+          detail="Every room with a tenant: money expected for the month against what has been paid. Tap a room for details." />
         {RentStatus()}
+        <div className="spacer" />
+        {DepositList()}
         <div className="spacer" />
         <Heading level={2} title="All payments" detail="M-Pesa (in app and PayBill), cash and bank" />
         <div className="actions">

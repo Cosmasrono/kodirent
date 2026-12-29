@@ -1,4 +1,4 @@
-import { tenancyRecord, billRecord, rentCandidates, reminderCandidates, claimAutomation, ownerProperties, adminRecords, tenantRecords, caretakerTickets, dueBalance, claimSms } from "./queries";
+import { unpaidBills, tenancyRecord, billRecord, rentCandidates, reminderCandidates, claimAutomation, ownerProperties, adminRecords, tenantRecords, caretakerTickets, dueBalance, claimSms } from "./queries";
 import { randomBytes } from "node:crypto";
 import { after } from "next/server";
 import type { Client } from "./db";
@@ -150,6 +150,16 @@ function addMonths(date: string, months: number): string {
   return target.toISOString().slice(0, 10);
 }
 
+/** "2026-12" as "December 2026". */
+const monthName = (period: unknown) =>
+  new Date(`${period}-01T00:00:00Z`).toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" });
+
+/** A month's rent is due on the tenancy's due day, or on the move-in date if that is later. */
+function rentDue(item: Row, period: string): string {
+  const dueDay = period + "-" + String(item.due_day).padStart(2, "0");
+  return String(item.start_date) > dueDay ? String(item.start_date) : dueDay;
+}
+
 /**
  * Raises one rent bill per active tenancy for a month (never twice). A tenant who has given notice
  * and leaves before that month's due date is not billed.
@@ -160,8 +170,7 @@ async function billRent(tx: Db, period: string, actorId: unknown) {
   let count = 0;
   let skipped = 0;
   for (const item of leases) {
-    const dueDay = first.slice(0, 8) + String(item.due_day).padStart(2, "0");
-    const due = String(item.start_date) > dueDay ? String(item.start_date) : dueDay;
+    const due = rentDue(item, first.slice(0, 7));
     if (item.notice_move_out && String(item.notice_move_out) < due) {
       skipped++;
       continue;
@@ -182,8 +191,7 @@ async function billNextMonth(tx: Db, item: Row, actorId: unknown) {
   do {
     period = addMonths(period + "-01", 1).slice(0, 7);
   } while (await first(tx, "bills", { where: { lease_id: item.id, kind: "Rent", period }, select: { id: true } }));
-  const dueDay = period + "-" + String(item.due_day).padStart(2, "0");
-  const due = String(item.start_date) > dueDay ? String(item.start_date) : dueDay;
+  const due = rentDue(item, period);
   const { id } = await insert(tx, "bills", { lease_id: item.id, kind: "Rent", due, amount: item.rent, period });
   await raiseBill(tx, id);
   await audit(tx, actorId, "rent.next_month", { lease: item.id, period });
@@ -370,16 +378,39 @@ export async function photo(db: Db, actor: Row, photoId: number): Promise<Buffer
   return Buffer.from(item.content as ArrayBuffer);
 }
 
+/**
+ * Adds whether any rent was billed yet, and when the next automatic rent bill falls due. Follows
+ * `runAutomation` and `billRent`; null when nothing will be billed automatically.
+ */
+function withNextRent({ leases, bills }: { leases: Row[]; bills: Row[] }, settings: ReturnType<typeof settingsFrom>) {
+  const billed = new Map<unknown, Set<unknown>>();
+  for (const item of bills) {
+    if (item.kind === "Rent") billed.set(item.lease_id, (billed.get(item.lease_id) ?? new Set()).add(item.period));
+  }
+  const oldest = addMonths(today().slice(0, 7) + "-01", -3).slice(0, 7);
+  return leases.map<Row>((item) => {
+    const periods = billed.get(item.id);
+    let next: string | null = null;
+    if (settings.auto_billing && !item.end_date) {
+      let period = [oldest, settings.auto_billing_since, String(item.start_date).slice(0, 7)].sort().at(-1)!;
+      while (periods?.has(period)) period = addMonths(period + "-01", 1).slice(0, 7);
+      next = rentDue(item, period);
+      if (item.notice_move_out && String(item.notice_move_out) < next) next = null;
+    }
+    return { ...item, rent_billed: periods ? 1 : 0, next_rent: next };
+  });
+}
+
 export async function dashboard(db: Db, actor: Row): Promise<Row> {
   if (actor.role === "owner") return { properties: await ownerProperties(db, actor.id) };
   if (actor.role === "caretaker") return { tickets: await caretakerTickets(db, actor.id) };
   const shared = { paybill: PAYBILL, online_payments: ONLINE_PAYMENTS };
   if (actor.role === "admin") {
     const { settings, ...records } = await adminRecords(db);
-    return { ...records, ...shared, settings: settingsFrom(settings) };
+    return { ...records, leases: withNextRent(records, settingsFrom(settings)), ...shared, settings: settingsFrom(settings) };
   }
-  const { wifi, ...records } = await tenantRecords(db, actor.id);
-  return { ...records, ...shared, wifi: wifi && wifiView(wifi.property, wifi.latest) };
+  const { wifi, settings, ...records } = await tenantRecords(db, actor.id);
+  return { ...records, leases: withNextRent(records, settingsFrom(settings)), ...shared, wifi: wifi && wifiView(wifi.property, wifi.latest) };
 }
 
 // ---- M-Pesa payments -------------------------------------------------------------------------
@@ -401,9 +432,13 @@ async function httpJson(url: string, init: RequestInit = {}): Promise<{ status: 
 async function paymentReceipt(db: Db, row: Row) {
   const tenancy = await lease(db, row.lease_id);
   const { owed, credit, depositDue } = await leaseMoney(db, row.lease_id);
+  const rentBilled = await first(db, "bills", { where: { lease_id: row.lease_id, kind: "Rent" }, select: { id: true } });
+  const unpaid = owed > 0 ? await unpaidBills(db, row.lease_id, { skipKind: "Deposit" }) : [];
   const position = (owed > 0
-    ? `Balance due KSh ${shillings(owed)}.`
-    : credit > 0 ? `Credit of KSh ${shillings(credit)} will go to your next bill.` : "Your rent is fully paid.") +
+    ? unpaid.length === 1
+      ? `${monthName(unpaid[0].period)} ${String(unpaid[0].kind).toLowerCase()} still unpaid: KSh ${shillings(owed)}.`
+      : `Balance due KSh ${shillings(owed)}.`
+    : credit > 0 ? `Credit of KSh ${shillings(credit)} will go to your next bill.` : rentBilled ? "Your rent is fully paid." : "No rent billed yet.") +
     (depositDue > 0 ? ` Refundable deposit still unpaid: KSh ${shillings(depositDue)}.` : "");
   await queueSms(
     db,
@@ -465,7 +500,7 @@ export async function syncGateway(client: Client, row: Row): Promise<Row> {
   return row;
 }
 
-/** Pays towards one bill: the same M-Pesa prompt, with that bill settled first. */
+/** Pays towards one bill: the same M-Pesa prompt, with that bill settled first after any unpaid deposit. */
 export async function startPayment(client: Client, actor: Row, body: Body, billId: number, rate: RateFn) {
   const item = await bill(client, billId);
   return pushPayment(client, actor, item.lease_id, billId, body, rate);
@@ -999,11 +1034,20 @@ export async function adminAction(client: Client, actor: Row, path: string, body
         const added = await insert(tx, "bills", { lease_id: item.id, kind: "Deposit", due: starts, amount: deposit, period: starts.slice(0, 7) });
         await postBill(tx, await bill(tx, added.id));
       }
-      let welcome = `KodiRent: Welcome to ${item.property}, Room ${item.room}.${payBillHint(item.ref)}`;
+      // The first month's rent is charged with the deposit, so whatever the deposit payment doesn't cover
+      // shows as that month's unpaid rent. Someone who moved in before this month is an existing tenant
+      // being added late, so their old month isn't billed. One message covers both charges.
+      const firstRent = starts.slice(0, 7) >= today().slice(0, 7) ? starts.slice(0, 7) : null;
+      if (firstRent) {
+        const added = await insert(tx, "bills", { lease_id: item.id, kind: "Rent", due: rentDue(item, firstRent), amount: item.rent, period: firstRent });
+        await postBill(tx, await bill(tx, added.id));
+      }
+      const charges = [deposit && `deposit KSh ${shillings(deposit)}`, firstRent && `${monthName(firstRent)} rent KSh ${shillings(item.rent)}`].filter(Boolean).join(" and ");
+      let welcome = `KodiRent: Welcome to ${item.property}, Room ${item.room}.${charges ? ` To pay: ${charges}.` : ""}${payBillHint(item.ref)}`;
       if (!item.sms_only && !item.activated) welcome += signUpHint(item.email);
       await queueSms(tx, recipient, welcome.trim());
       await audit(tx, actor.id, "lease.created", item.id);
-      return item;
+      return { ...item, first_rent: firstRent };
     } else if (path === "/bills") {
       const tenancy = await lease(tx, recordId(body.lease_id));
       ensure(!tenancy.end_date, "Choose an active tenancy.");

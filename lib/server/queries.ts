@@ -79,7 +79,8 @@ export async function unpaidBills(db: Db, leaseId: unknown, options: { onlyKind?
   const rows = await find(db, "bills", { where: { lease_id: leaseId,
     ...(options.onlyKind ? { kind: options.onlyKind } : options.skipKind ? { kind: { not: options.skipKind } } : {}) } });
   const allocations = await find(db, "allocations", { where: { bill_id: { in: ids(rows) } } });
-  const rank = (row: Row) => row.id === options.preferredBill ? 0 : row.kind === "Deposit" ? 1 : 2;
+  // The deposit always comes first: a payment that covers it must secure the room, whichever bill was chosen.
+  const rank = (row: Row) => row.kind === "Deposit" ? 0 : row.id === options.preferredBill ? 1 : 2;
   return rows.map<Row & { balance: number }>((row) => ({ ...row, balance: Number(row.amount) - total(allocations.filter((a) => a.bill_id === row.id), "amount") }))
     .filter((row) => row.balance > 0)
     .sort((a, b) => rank(a) - rank(b) || String(a.due).localeCompare(String(b.due)) || Number(a.id) - Number(b.id));
@@ -288,13 +289,13 @@ export async function adminRecords(db: Db) {
       return { ...row, tenant: tenancy?.tenant, room: tenancy?.room, property: tenancy?.property };
     }),
     properties,
-    units: unitRows(units, properties, leases),
+    units: unitRows(units, properties, money.leases),
     staff: users.filter((row) => row.role === "caretaker" || row.role === "owner").map<Row>(({ id, name, role }) => ({ id, name, role })),
   };
 }
 
 export async function tenantRecords(db: Db, userId: unknown) {
-  const [[leases, [bills, allocations, payments, tickets], places, extras, wifi], messages, failures] = await together(db,
+  const [[leases, [bills, allocations, payments, tickets], places, extras, wifi], messages, failures, settings] = await together(db,
     async () => {
       const own = await find(db, "leases", { where: { user_id: userId }, orderBy: { id: "desc" } });
       const where = { lease_id: { in: ids(own) } };
@@ -308,7 +309,8 @@ export async function tenantRecords(db: Db, userId: unknown) {
     },
     // The tenant's messages: bills, receipts and reminders, newest first.
     () => tenantMessages(db, userId),
-    () => failureQuery(db));
+    () => failureQuery(db),
+    () => find(db, "settings", { select: { key: true, value: true } }));
   const money = moneyRows({ leases, bills, allocations, payments, tickets }, places);
   const current = money.leases.find((row) => !row.end_date);
   return {
@@ -316,6 +318,7 @@ export async function tenantRecords(db: Db, userId: unknown) {
     payments: withFailures(payments, failures),
     tickets: ticketRows(tickets, money.leases, extras),
     messages,
+    settings,
     wifi: current ? { property: places.properties.find((row) => row.id === current.property_id), latest: wifi.find((row) => row.lease_id === current.id) } : null,
   };
 }
@@ -353,15 +356,23 @@ export async function ownerProperties(db: Db, ownerId: unknown) {
     const own = units(p.id).flatMap((unit) => leases(unit.id));
     // A deposit is settled at move-out, so only current tenancies' deposits are still held.
     const current = own.filter((l) => !l.end_date);
-    return { id: p.id, name: p.name, units: units(p.id).length, occupied: current.length,
+    const reserved = current.filter((l) => total(bills(l.id).filter((b) => deposits.has(b.id)), "amount") > total(depositReceipts(l.id), "amount")).length;
+    return { id: p.id, name: p.name, units: units(p.id).length, occupied: current.length - reserved, reserved,
       billed: total(own.flatMap((l) => bills(l.id)).filter((b) => b.kind !== "Deposit"), "amount"),
       collected: total(own.flatMap((l) => payments(l.id)), "amount") - total(own.flatMap((l) => depositReceipts(l.id)), "amount"),
       deposits_held: total(current.flatMap((l) => depositReceipts(l.id)), "amount") };
   });
 }
+/**
+ * A room is `occupied` once its tenant has paid the whole deposit. Until then it is `reserved`:
+ * held for that tenant, so nobody else can be added to it. `leases` must carry `deposit_due`.
+ */
 function unitRows(units: Row[], properties: Row[], leases: Row[]) {
-  const names = byId(properties), occupied = new Set(leases.filter((l) => l.end_date === null).map((l) => l.unit_id));
-  return units.map<Row & { occupied: number }>((unit) => ({ ...unit, property: names.get(unit.property_id)?.name ?? "", occupied: occupied.has(unit.id) ? 1 : 0 }))
+  const names = byId(properties), current = new Map(leases.filter((l) => l.end_date === null).map((l) => [l.unit_id, l]));
+  return units.map<Row & { occupied: number; reserved: number }>((unit) => {
+    const tenancy = current.get(unit.id), reserved = Number(tenancy?.deposit_due ?? 0) > 0;
+    return { ...unit, property: names.get(unit.property_id)?.name ?? "", occupied: tenancy && !reserved ? 1 : 0, reserved: reserved ? 1 : 0 };
+  })
     .sort((a, b) => String(a.property).localeCompare(String(b.property)) || String(a.label).length - String(b.label).length || String(a.label).localeCompare(String(b.label)));
 }
 

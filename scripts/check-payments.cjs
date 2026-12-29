@@ -134,6 +134,67 @@ if (!process.argv.includes("--isolated")) {
         assert.doesNotMatch(mail.at(-1).text, /wrong PIN/);
       }
       assert.equal(mail.length, 3);
+
+      // A new tenant can pay just the deposit, the full amount, or anything from the deposit up.
+      refusal = null;
+      let person = 0;
+      const moveIn = async (pay) => {
+        const n = ++person;
+        const room = await logic.adminAction(db, admin, "/units", { property_id: property.id, room: `N${n}`, rent: 5000 });
+        const item = await logic.adminAction(db, admin, "/leases", { unit_id: room.id, name: `New ${n}`, phone: `071234569${n}`, due_day: 5, start_date: today(), deposit: 8000 });
+        const who = await first(db, "users", { where: { id: item.user_id } });
+        statusReply = { status: "SUCCESS", provider_reference: `TESTRCPTN${n}` };
+        await logic.syncGateway(db, await pay(item, who));
+        const occupied = (await logic.dashboard(db, admin)).units.find((row) => row.id === room.id).occupied;
+        return { id: item.id, occupied, ...(await ledger.leaseMoney(db, item.id)) };
+      };
+      const leaseSeen = async (id, who = admin) => (await logic.dashboard(db, who)).leases.find((row) => row.id === id);
+      const billRentNow = () => logic.adminAction(db, admin, "/rent-run", { month: today().slice(0, 7) });
+      const textsTo = async (id) => {
+        const { user_id } = await first(db, "leases", { where: { id } });
+        return (await db.sms.findMany({ where: { phone: (await first(db, "users", { where: { id: user_id } })).phone } })).map((row) => row.message);
+      };
+      const thisMonth = new Date(`${today().slice(0, 7)}-01T00:00:00Z`).toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" });
+
+      // Only the deposit: the room is secured and this month's rent stays unpaid.
+      const onlyDeposit = await moveIn((item, who) => logic.payAccount(db, who, item.id, { amount: 8000 }, noLimit));
+      assert.deepEqual([onlyDeposit.occupied, onlyDeposit.depositDue, onlyDeposit.owed, onlyDeposit.credit], [1, 0, 5000, 0]);
+      const messages = await textsTo(onlyDeposit.id);
+      assert.ok(messages.some((text) => text.includes(`To pay: deposit KSh 8,000 and ${thisMonth} rent KSh 5,000.`)));
+      assert.ok(messages.some((text) => text.includes(`${thisMonth} rent still unpaid: KSh 5,000.`)));
+      // A custom amount: what is above the deposit goes to the rent.
+      const between = await moveIn((item, who) => logic.payAccount(db, who, item.id, { amount: 9500 }, noLimit));
+      assert.deepEqual([between.occupied, between.depositDue, between.owed, between.credit], [1, 0, 3500, 0]);
+      // The full amount settles both, and the rent run doesn't bill the month again.
+      const full = await moveIn((item, who) => logic.payAccount(db, who, item.id, { amount: 13000 }, noLimit));
+      assert.deepEqual([full.occupied, full.depositDue, full.owed, full.credit], [1, 0, 0, 0]);
+      assert.equal((await billRentNow()).count, 0);
+      assert.deepEqual(await ledger.leaseMoney(db, full.id), { owed: 0, depositDue: 0, credit: 0, depositPaid: 8000 });
+
+      // A tenant who moved in long ago isn't billed for that old month: the next automatic rent is shown.
+      const oldRoom = await logic.adminAction(db, admin, "/units", { property_id: property.id, room: "OLD", rent: 5000 });
+      const old = await logic.adminAction(db, admin, "/leases", { unit_id: oldRoom.id, name: "Old Tenant", phone: "0712345600", due_day: 5, start_date: "2020-03-10", deposit: 0 });
+      const since = (await logic.getSettings(db)).auto_billing_since;
+      for (const who of [admin, { id: old.user_id, role: "tenant" }]) {
+        const seen = await leaseSeen(old.id, who);
+        assert.deepEqual([seen.rent_billed, seen.next_rent], [0, `${since}-05`]);
+      }
+      assert.equal((await ledger.statement(db, old.id)).rentBilled, false);
+      await logic.recordPayment(db, admin, old.id, { amount: 1, method: "Cash" });
+      // Once that month is billed, the date moves on by a month.
+      await logic.adminAction(db, admin, "/rent-run", { month: since });
+      const later = await leaseSeen(old.id);
+      assert.equal(later.rent_billed, 1);
+      assert.ok(later.next_rent > `${since}-05` && later.next_rent.endsWith("-05"));
+      await logic.updateSettings(db, admin, { auto_billing: "off", billing_day: 5 });
+      assert.equal((await leaseSeen(old.id)).next_rent, null);
+      // Paying from the rent bill still settles the deposit first, so the room is secured.
+      const viaRent = await moveIn(async (item, who) => {
+        const rentBill = await first(db, "bills", { where: { lease_id: item.id, kind: "Rent" } });
+        return logic.startPayment(db, who, { amount: 8000 }, rentBill.id, noLimit);
+      });
+      assert.deepEqual([viaRent.occupied, viaRent.depositDue, viaRent.owed], [1, 0, 5000]);
+      assert.equal((await ledger.ledgerReport(db, "2000-01-01", "2100-12-31")).balanced, true);
       console.log("Tenant payment checks passed.");
     } finally {
       await db.$disconnect();

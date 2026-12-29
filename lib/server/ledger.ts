@@ -10,7 +10,7 @@ import { tenancyRecord, rememberedLabel, unpaidBills, paymentCredits, moneyTotal
  *   move-out refund      Dr 2100 + Dr 2200              Cr 4200 damage + Cr cash refunded
  *
  * Allocations record which bills each payment settled. A payment is spread over the tenant's
- * unpaid bills: the bill they chose first, then deposits, then the oldest due date.
+ * unpaid bills: the deposit first, then the bill they chose, then the oldest due date.
  */
 import { ensure, money, now, today, type Body, type Row } from "./core";
 import { find, first, insert, insertMany, update, remove, save, together, transaction, type Db } from "./db";
@@ -111,7 +111,7 @@ async function allocate(
 }
 
 /**
- * Records a confirmed payment: settles bills (chosen bill, deposits, then oldest first),
+ * Records a confirmed payment: settles bills (deposit, chosen bill, then oldest first),
  * keeps any extra as the tenant's credit, and posts the journal entry.
  */
 export async function receivePayment(db: Db, payment: Row, preferredBill?: unknown) {
@@ -313,13 +313,13 @@ export async function ledgerCsv(db: Db, from: string, to: string): Promise<strin
  * deposit is shown on its own lines with its own balance, so `balance` is rent and other bills only.
  */
 export async function statement(db: Db, leaseId: unknown) {
-  const [entries, deposits, allocations, moveOut, money] = await together(db,
+  const [entries, bills, allocations, moveOut, money] = await together(db,
     () => statementEntries(db, leaseId),
-    () => find(db, "bills", { where: { lease_id: leaseId, kind: "Deposit" }, select: { id: true } }),
+    () => find(db, "bills", { where: { lease_id: leaseId, kind: { in: ["Deposit", "Rent"] } }, select: { id: true, kind: true } }),
     () => find(db, "allocations", { where: { lease_id: leaseId } }),
     () => first(db, "move_outs", { where: { lease_id: leaseId } }),
     () => leaseMoney(db, leaseId));
-  const depositBills = new Set(deposits.map((b) => b.id));
+  const depositBills = new Set(bills.filter((b) => b.kind === "Deposit").map((b) => b.id));
   const toDeposit = (rows: Row[]) => rows.filter((a) => depositBills.has(a.bill_id)).reduce((sum, a) => sum + Number(a.amount), 0);
   /** The part of an entry's change that belongs to the deposit. */
   const depositPart = (entry: Row): number => {
@@ -348,7 +348,7 @@ export async function statement(db: Db, leaseId: unknown) {
     }
   }
   // `balance` is from the journal; `owed` and `credit` come from bills and payments. They agree.
-  return { lines, balance: owed, depositBalance: depositOwed, ...money, moveOut };
+  return { lines, balance: owed, depositBalance: depositOwed, rentBilled: bills.some((b) => b.kind === "Rent"), ...money, moveOut };
 }
 
 /** Whether `backfillLedger` would have nothing to do. */

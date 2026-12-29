@@ -25,7 +25,17 @@ if (!process.argv.includes("--isolated")) {
       assert.equal(typeof tenancy.id, "number");
       const tenant = await first(db, "users", { where: { id: tenancy.user_id } });
       const month = today().slice(0, 7);
-      assert.equal((await logic.adminAction(db, admin, "/rent-run", { month })).count, 1);
+      // Until the deposit is paid in full the room is held for the tenant, not occupied.
+      const roomStatus = async () => {
+        const room = (await logic.dashboard(db, admin)).units.find((row) => row.id === unit.id);
+        const owned = (await logic.dashboard(db, { id: owner.id, role: "owner" })).properties[0];
+        assert.deepEqual([owned.occupied, owned.reserved], [room.occupied, room.reserved], "The owner sees the same status");
+        return room.occupied ? "occupied" : room.reserved ? "reserved" : "vacant";
+      };
+      assert.equal(await roomStatus(), "reserved");
+      await assert.rejects(() => logic.adminAction(db, admin, "/leases", { unit_id: unit.id, name: "Other", phone: "0712345682", rent: 5000, due_day: 5, start_date: today(), deposit: 0 }));
+      // The first month's rent is billed with the deposit, and the rent run never bills it again.
+      assert.equal(await db.bills.count({ where: { lease_id: tenancy.id, kind: "Rent", period: month } }), 1);
       assert.equal((await logic.adminAction(db, admin, "/rent-run", { month })).count, 0);
       // Crafted filter objects are refused instead of reaching the database.
       for (const bad of [{ gt: 0 }, "1", [1], null]) {
@@ -37,7 +47,10 @@ if (!process.argv.includes("--isolated")) {
       assert.deepEqual(await ledger.leaseMoney(db, tenancy.id), { owed: 5000, depositDue: 2000, credit: 0, depositPaid: 0 });
 
       // Optional receipt fields can be null on multiple documents. Overpayments become credit.
-      await logic.recordPayment(db, admin, tenancy.id, { amount: 3000, method: "Cash" });
+      await logic.recordPayment(db, admin, tenancy.id, { amount: 1500, method: "Cash" });
+      assert.equal(await roomStatus(), "reserved", "Part of a deposit does not occupy the room");
+      await logic.recordPayment(db, admin, tenancy.id, { amount: 1500, method: "Cash" });
+      assert.equal(await roomStatus(), "occupied");
       await logic.recordPayment(db, admin, tenancy.id, { amount: 5000, method: "Bank" });
       assert.deepEqual(await ledger.leaseMoney(db, tenancy.id), { owed: 0, depositDue: 0, credit: 1000, depositPaid: 2000 });
       await logic.adminAction(db, admin, "/bills", { lease_id: tenancy.id, kind: "Water", due: today(), amount: 500 });
@@ -86,6 +99,7 @@ if (!process.argv.includes("--isolated")) {
 
       const settled = await logic.tenancyAction(db, admin, tenancy.id, "end", { damage: 200, method: "Cash" });
       assert.equal(settled.refund, 2400);
+      assert.equal(await roomStatus(), "vacant");
       assert.equal((await ledger.ledgerReport(db, "2000-01-01", "2100-12-31")).balanced, true);
       const replacement = await logic.adminAction(db, admin, "/leases", { unit_id: unit.id, name: "Next tenant", phone: "0712345683", rent: 5000, due_day: 5, start_date: today(), deposit: 0 });
       assert.ok(replacement.id > tenancy.id);
@@ -99,7 +113,7 @@ if (!process.argv.includes("--isolated")) {
       const one = await logic.tenancyAction(db, admin, trial.id, "next-month", {});
       const two = await logic.tenancyAction(db, admin, trial.id, "next-month", {});
       assert.ok(one.period > month && two.period > one.period);
-      assert.equal((await ledger.leaseMoney(db, trial.id)).owed, 1400);
+      assert.equal((await ledger.leaseMoney(db, trial.id)).owed, 2100, "The first month and two more");
       await logic.tenancyAction(db, admin, trial.id, "end", { damage: 0 });
 
       console.log("MongoDB workflow checks passed: rentals, billing, credit, ledger, permissions, Wi-Fi, repairs, receipts, concurrent IDs, move-out and SMS.");
